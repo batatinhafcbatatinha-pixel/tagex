@@ -1,5 +1,8 @@
 # Tagex
 
+**English** | [Português (Brasil)](docs/README.pt-BR.md)
+
+
 A fast, native file explorer for Windows that has **no folders — only tags**.
 
 Point Tagex at any number of locations (local folders, drives or SMB network shares).
