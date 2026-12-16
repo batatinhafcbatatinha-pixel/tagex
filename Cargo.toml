@@ -9,10 +9,16 @@ crossbeam-channel = "0.5.17"
 directories = "6.0.0"
 eframe = "0.37.0"
 egui = "0.37"
-egui_extras = "0.37.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 open = "5.4.5"
 rfd = "0.18.0"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 trash = "5.3.0"
 windows = { version = "0.62.2", features = ["Win32_NetworkManagement_WNet", "Win32_Foundation", "Win32_NetworkManagement_NetManagement", "Win32_UI_Shell", "Win32_System_Com", "Win32_Graphics_Gdi", "Win32_UI_Shell_Common", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Globalization"] }
+
+[profile.release]
+# Whole-program optimization and no symbol tables: smaller, slightly faster binary.
+# panic stays "unwind" so a panicking worker thread does not take the whole app down.
+lto = "fat"
+codegen-units = 1
+strip = true
