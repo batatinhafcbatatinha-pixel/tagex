@@ -3,6 +3,7 @@
 //! `std::fs::read_dir` on Windows returns size/mtime straight from `FindNextFileW`, so the
 //! walk never opens individual files — this matters a lot over SMB.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -84,12 +85,20 @@ fn scan(conn: &mut Connection, job: &Job, out: &Sender<ScanMsg>, ctx: &egui::Con
     let threads = if network { 24 } else { 8 };
     let (files_rx, failed_dirs) = walk(root, threads);
 
+    // What the index already knows about this source. Files whose path, size and mtime are
+    // unchanged need no write at all, so a rescan of an unchanged library touches nothing on disk.
+    let known = load_known(conn, job.source).map_err(|e| e.to_string())?;
+    let mut seen_ids: HashSet<i64> = HashSet::with_capacity(known.len());
+
     let seen = now_millis();
     let mut count: u64 = 0;
     let mut batch: Vec<FileInfo> = Vec::with_capacity(4096);
     let mut last_report = std::time::Instant::now();
 
-    let flush = |conn: &mut Connection, batch: &mut Vec<FileInfo>| -> Result<(), String> {
+    let flush = |conn: &mut Connection, batch: &mut Vec<FileInfo>, seen_ids: &mut HashSet<i64>| -> Result<(), String> {
+        if batch.is_empty() {
+            return Ok(());
+        }
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         {
             let mut st = tx
@@ -98,12 +107,15 @@ fn scan(conn: &mut Connection, job: &Job, out: &Sender<ScanMsg>, ctx: &egui::Con
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
                      ON CONFLICT(path) DO UPDATE SET
                         source_id = excluded.source_id, name = excluded.name, ext = excluded.ext,
-                        size = excluded.size, mtime = excluded.mtime, seen = excluded.seen, missing = 0",
+                        size = excluded.size, mtime = excluded.mtime, seen = excluded.seen, missing = 0
+                     RETURNING id",
                 )
                 .map_err(|e| e.to_string())?;
             for f in batch.drain(..) {
-                st.execute(params![job.source, f.path, f.name, f.ext, f.size as i64, f.mtime, seen])
+                let id: i64 = st
+                    .query_row(params![job.source, f.path, f.name, f.ext, f.size as i64, f.mtime, seen], |r| r.get(0))
                     .map_err(|e| e.to_string())?;
+                seen_ids.insert(id);
             }
         }
         tx.commit().map_err(|e| e.to_string())
@@ -111,9 +123,16 @@ fn scan(conn: &mut Connection, job: &Job, out: &Sender<ScanMsg>, ctx: &egui::Con
 
     for chunk in files_rx {
         count += chunk.len() as u64;
-        batch.extend(chunk);
+        for f in chunk {
+            match known.get(&f.path) {
+                Some(k) if k.size == f.size as i64 && k.mtime == f.mtime => {
+                    seen_ids.insert(k.id);
+                }
+                _ => batch.push(f),
+            }
+        }
         if batch.len() >= 4000 {
-            flush(conn, &mut batch)?;
+            flush(conn, &mut batch, &mut seen_ids)?;
         }
         if last_report.elapsed() > Duration::from_millis(250) {
             let _ = out.send(ScanMsg::Progress { source: job.source, files: count });
@@ -121,28 +140,56 @@ fn scan(conn: &mut Connection, job: &Job, out: &Sender<ScanMsg>, ctx: &egui::Con
             last_report = std::time::Instant::now();
         }
     }
-    flush(conn, &mut batch)?;
+    flush(conn, &mut batch, &mut seen_ids)?;
 
     let failed: Vec<String> = std::mem::take(&mut *failed_dirs.lock().unwrap());
-    finish(conn, job.source, seen, &failed).map_err(|e| e.to_string())?;
+    // Known files not found this time, except under folders that failed to list (a flaky share
+    // must not wipe tags).
+    let failed_prefixes: Vec<String> = failed.iter().map(|d| format!("{}\\", d.to_lowercase())).collect();
+    let gone: Vec<i64> = known
+        .iter()
+        .filter(|(path, k)| !seen_ids.contains(&k.id) && !under_any(path, &failed_prefixes))
+        .map(|(_, k)| k.id)
+        .collect();
+    finish(conn, &gone).map_err(|e| e.to_string())?;
     Ok(count)
 }
 
-/// Marks unseen files as missing, re-links tags of moved/renamed files and drops untagged
-/// missing rows. Folders that failed to list are protected so a flaky share doesn't wipe tags.
-fn finish(conn: &mut Connection, source: i64, seen: i64, failed_dirs: &[String]) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
-    for dir in failed_dirs {
-        let escaped = dir.replace('^', "^^").replace('%', "^%").replace('_', "^_");
-        tx.execute(
-            "UPDATE files SET seen = ?1 WHERE source_id = ?2 AND path LIKE ?3 ESCAPE '^'",
-            params![seen, source, format!("{escaped}\\%")],
-        )?;
+struct Known {
+    id: i64,
+    size: i64,
+    mtime: i64,
+}
+
+/// Present (not missing) files of a source, keyed by their exact path.
+fn load_known(conn: &Connection, source: i64) -> rusqlite::Result<HashMap<String, Known>> {
+    let mut st = conn.prepare("SELECT id, path, size, mtime FROM files WHERE source_id = ?1 AND missing = 0")?;
+    let mut rows = st.query([source])?;
+    let mut out = HashMap::new();
+    while let Some(r) = rows.next()? {
+        out.insert(r.get(1)?, Known { id: r.get(0)?, size: r.get(2)?, mtime: r.get(3)? });
     }
-    tx.execute(
-        "UPDATE files SET missing = 1 WHERE source_id = ?1 AND seen <> ?2",
-        params![source, seen],
-    )?;
+    Ok(out)
+}
+
+fn under_any(path: &str, prefixes_lc: &[String]) -> bool {
+    if prefixes_lc.is_empty() {
+        return false;
+    }
+    let p = path.to_lowercase();
+    prefixes_lc.iter().any(|d| p.starts_with(d.as_str()))
+}
+
+/// Marks `gone` files as missing, re-links tags of moved/renamed files and drops untagged
+/// missing rows.
+fn finish(conn: &mut Connection, gone: &[i64]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut st = tx.prepare("UPDATE files SET missing = 1 WHERE id = ?1")?;
+        for id in gone {
+            st.execute([id])?;
+        }
+    }
     // A missing tagged file with an identical twin (same name, size, mtime) was moved: carry tags over.
     tx.execute_batch(
         "INSERT OR IGNORE INTO file_tags(file_id, tag_id)
@@ -241,4 +288,107 @@ fn read_one(dir: &Path, dir_tx: &Sender<PathBuf>, pending: &AtomicUsize, failed:
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tagex-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn run(conn: &mut Connection, source: i64, path: &Path) -> u64 {
+        let (tx, _rx) = unbounded();
+        let job = Job { source, path: path.to_string_lossy().into_owned() };
+        scan(conn, &job, &tx, &egui::Context::default()).unwrap()
+    }
+
+    fn live_paths(conn: &Connection) -> Vec<String> {
+        let mut v: Vec<String> = db::load_snapshot(conn, 0).unwrap().files.into_iter().map(|f| f.path).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn rescan_tracks_changes_and_keeps_tags_of_moved_files() {
+        let root = temp_dir("rescan");
+        let lib = root.join("lib");
+        std::fs::create_dir_all(lib.join("sub")).unwrap();
+        std::fs::write(lib.join("a.txt"), b"aaa").unwrap();
+        std::fs::write(lib.join("sub").join("b.jpg"), b"bb").unwrap();
+        std::fs::write(lib.join("c.rs"), b"c").unwrap();
+        let mut conn = db::open(&root.join("t.db")).unwrap();
+        let src = db::add_source(&conn, &lib.to_string_lossy()).unwrap();
+
+        assert_eq!(run(&mut conn, src, &lib), 3);
+        assert_eq!(live_paths(&conn).len(), 3);
+        // Unchanged rescan keeps the same rows.
+        let ids_before: Vec<i64> = db::load_snapshot(&conn, 0).unwrap().files.iter().map(|f| f.id).collect();
+        assert_eq!(run(&mut conn, src, &lib), 3);
+        let ids_after: Vec<i64> = db::load_snapshot(&conn, 0).unwrap().files.iter().map(|f| f.id).collect();
+        assert_eq!(ids_before, ids_after);
+
+        // Tag b.jpg, then move it; delete untagged c.rs; modify a.txt.
+        let snap = db::load_snapshot(&conn, 0).unwrap();
+        let b = snap.files.iter().find(|f| f.name == "b.jpg").unwrap().id;
+        let tag = db::create_tag(&conn, "t", 0).unwrap();
+        db::tag_files(&mut conn, tag, &[b], true).unwrap();
+        std::fs::rename(lib.join("sub").join("b.jpg"), lib.join("b.jpg")).unwrap();
+        std::fs::remove_file(lib.join("c.rs")).unwrap();
+        std::fs::write(lib.join("a.txt"), b"aaaaaa").unwrap();
+
+        assert_eq!(run(&mut conn, src, &lib), 2);
+        let snap = db::load_snapshot(&conn, 0).unwrap();
+        assert_eq!(snap.files.len(), 2);
+        let moved = snap.files.iter().find(|f| f.name == "b.jpg").unwrap();
+        assert!(moved.path.ends_with("lib\\b.jpg"), "{}", moved.path);
+        assert_eq!(moved.tags, vec![tag]);
+        assert_eq!(snap.files.iter().find(|f| f.name == "a.txt").unwrap().size, 6);
+        // The old row of the moved file is gone, not just hidden.
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2);
+
+        // A case-only rename updates the same row (paths are case-insensitive) and keeps its tags.
+        std::fs::rename(lib.join("b.jpg"), lib.join("B.jpg")).unwrap();
+        assert_eq!(run(&mut conn, src, &lib), 2);
+        let snap = db::load_snapshot(&conn, 0).unwrap();
+        let renamed = snap.files.iter().find(|f| f.name == "B.jpg").expect("renamed row");
+        assert_eq!((renamed.id, renamed.tags.clone()), (moved.id, vec![tag]));
+        assert_eq!(snap.files.len(), 2);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Timing of a first scan and an unchanged rescan of `TAGEX_BENCH_DIR`.
+    /// `cargo test --release scan_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn scan_bench() {
+        let dir = PathBuf::from(std::env::var("TAGEX_BENCH_DIR").expect("set TAGEX_BENCH_DIR"));
+        let root = temp_dir("bench");
+        let db_path = root.join("t.db");
+        let mut conn = db::open(&db_path).unwrap();
+        let src = db::add_source(&conn, &dir.to_string_lossy()).unwrap();
+        for label in ["first scan", "rescan", "rescan"] {
+            let t = Instant::now();
+            let n = run(&mut conn, src, &dir);
+            let wal = std::fs::metadata(root.join("t.db-wal")).map(|m| m.len()).unwrap_or(0);
+            eprintln!("{label}: {n} files in {:?} (wal {} KiB)", t.elapsed(), wal / 1024);
+        }
+        let t = Instant::now();
+        let (rx, _) = walk(dir.clone(), 8);
+        let n: usize = rx.iter().map(|c| c.len()).sum();
+        eprintln!("walk only: {n} files in {:?}", t.elapsed());
+        let t = Instant::now();
+        let snap = db::load_snapshot(&conn, 0).unwrap();
+        eprintln!("load_snapshot: {} files in {:?}", snap.files.len(), t.elapsed());
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
